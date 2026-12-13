@@ -1,0 +1,753 @@
+From c71c051995a0b0a9029c14efbf5660a300f9ac5d Mon Sep 17 00:00:00 2001
+From: SoloLuck-ops <releases@sololuck.io>
+Date: Sun, 13 Dec 2026 23:04:52 +0700
+Subject: [PATCH 3/3] SoloLuck 3-5/5 (v1.9.0 port): parallel block submit on
+ private connsocks; save the hex first; no answer is UNRESOLVED, not rejected
+
+Carried from bbc7ba5b (generator half), 19c18b70 and df497b7a (v1.2.0),
+adapted to v1.9.0's verdict API (submit_block/generator_submitblock return
+1 accepted, 0 refused, -1 no answer).
+
+v1.9.0 now submits to every bitcoind and retries silence itself, but one
+node at a time, on each node's shared template connsock, RPC_TIMEOUT (60 s)
+per call, on the stratifier's thread for up to 300 s. That brings back the
+two September failures: a hung or stalled primary holds the block back
+from the healthy node (regtest 2026-09-03: 90.7 s and 119.5 s). So the
+SoloLuck fan-out replaces upstream's generator_submitblock loop:
+  - every configured bitcoind gets its own connsock and thread, 8 s x 3
+    attempts (silence only is retried), caller bounded to 44 s, returns on
+    the first acceptance; preciousblock goes to each accepting node;
+  - the block hex is saved before the first submit (upstream's
+    save_unsubmitted_block still runs on -1 as well);
+  - -1 starts a background resubmit (5 s -> 60 s backoff, 30 min) and the
+    stratifier records UNRESOLVED instead of 'rejected'.
+'BLOCK ACCEPTED!' and 'SUBMIT BLOCK RETURNED:' lines now name the node.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/bitcoin.c    |  36 ++++-
+ src/bitcoin.h    |   2 +
+ src/ckpool.c     |  19 ++-
+ src/ckpool.h     |   1 +
+ src/generator.c  | 384 +++++++++++++++++++++++++++++++++++++++--------
+ src/generator.h  |   1 +
+ src/stratifier.c |  46 +++++-
+ 7 files changed, 413 insertions(+), 76 deletions(-)
+
+diff --git a/src/bitcoin.c b/src/bitcoin.c
+index 6519b8c3..62201b0e 100644
+--- a/src/bitcoin.c
++++ b/src/bitcoin.c
+@@ -421,8 +421,10 @@ out:
+ 
+ /* Make one submitblock call. Returns 1 if the node accepted the block (or
+  * already had it), 0 if the node answered and rejected it, and -1 if no usable
+- * answer came back, in which case the caller may retry elsewhere or later. */
+-int submit_block(connsock_t *cs, const char *params)
++ * answer came back, in which case the caller may retry elsewhere or later.
++ * SoloLuck: the caller chooses the timeout in seconds, so the block submit
++ * fan-out in generator.c can bound every attempt on its private connsocks. */
++int submit_block_timeout(connsock_t *cs, const char *params, float timeout)
+ {
+ 	yyjson_val *root, *res_val;
+ 	const char *res_ret;
+@@ -433,7 +435,7 @@ int submit_block(connsock_t *cs, const char *params)
+ 	rpc_req = rpc_req_string("submitblock", params);
+ 	if (unlikely(!rpc_req))
+ 		return ret;
+-	doc = yyjson_rpc_call(cs, rpc_req);
++	doc = yyjson_rpc_call_timeout(cs, rpc_req, timeout);
+ 	dealloc(rpc_req);
+ 	if (!doc) {
+ 		LOGWARNING("%s:%s Failed to get valid json response to submitblock", cs->url, cs->port);
+@@ -452,7 +454,7 @@ int submit_block(connsock_t *cs, const char *params)
+ 	if (!yyjson_is_null(res_val)) {
+ 		res_ret = yyjson_get_str(res_val);
+ 		if (res_ret && strlen(res_ret)) {
+-			LOGWARNING("SUBMIT BLOCK RETURNED: %s", res_ret);
++			LOGWARNING("SUBMIT BLOCK RETURNED: %s (%s:%s)", res_ret, cs->url, cs->port);
+ 			/* Consider duplicate response as an accepted block */
+ 			if (safecmp(res_ret, "duplicate")) {
+ 				ret = 0;
+@@ -463,13 +465,37 @@ int submit_block(connsock_t *cs, const char *params)
+ 			goto out;
+ 		}
+ 	}
+-	LOGWARNING("BLOCK ACCEPTED!");
++	LOGWARNING("BLOCK ACCEPTED! (%s:%s)", cs->url, cs->port);
+ 	ret = 1;
+ out:
+ 	yyjson_doc_free(doc);
+ 	return ret;
+ }
+ 
++int submit_block(connsock_t *cs, const char *params)
++{
++	return submit_block_timeout(cs, params, RPC_TIMEOUT);
++}
++
++/* SoloLuck: preciousblock with a bounded wait, used on the block submit
++ * connsock of every bitcoind that accepted the block. */
++void precious_block_timeout(connsock_t *cs, const char *params, float timeout)
++{
++	yyjson_doc *doc;
++	char *rpc_req;
++
++	rpc_req = rpc_req_string("preciousblock", params);
++	if (unlikely(!rpc_req))
++		return;
++	doc = yyjson_rpc_call_timeout(cs, rpc_req, timeout);
++	dealloc(rpc_req);
++	if (doc)
++		LOGNOTICE("preciousblock %s sent to %s:%s", params, cs->url, cs->port);
++	else
++		LOGWARNING("preciousblock %s got no response from %s:%s", params, cs->url, cs->port);
++	yyjson_doc_free(doc);
++}
++
+ void precious_block(connsock_t *cs, const char *params)
+ {
+ 	char *rpc_req;
+diff --git a/src/bitcoin.h b/src/bitcoin.h
+index 48d523e1..d35cc0c3 100644
+--- a/src/bitcoin.h
++++ b/src/bitcoin.h
+@@ -27,7 +27,9 @@ int get_blockcount(connsock_t *cs);
+ bool get_blockhash(connsock_t *cs, int height, char *hash);
+ bool get_bestblockhash(connsock_t *cs, char *hash);
+ int submit_block(connsock_t *cs, const char *params);
++int submit_block_timeout(connsock_t *cs, const char *params, float timeout);
+ void precious_block(connsock_t *cs, const char *params);
++void precious_block_timeout(connsock_t *cs, const char *params, float timeout);
+ void submit_txn(connsock_t *cs, const char *params);
+ char *get_txn(connsock_t *cs, const char *hash);
+ 
+diff --git a/src/ckpool.c b/src/ckpool.c
+index 2654dd86..add98e10 100644
+--- a/src/ckpool.c
++++ b/src/ckpool.c
+@@ -802,9 +802,12 @@ static const char *rpc_method(const char *rpc_req)
+ 
+ /* All of these calls are made to bitcoind which prefers open/close instead
+  * of persistent connections so cs->fd is always invalid. */
+-static yyjson_doc *_yyjson_rpc_call(connsock_t *cs, const char *rpc_req, const bool info_only)
++/* SoloLuck: timeout is the total number of seconds allowed for the answer.
++ * The generic wrappers pass RPC_TIMEOUT; the block submit path passes
++ * something much shorter so a hung bitcoind can never hold up the others. */
++static yyjson_doc *_yyjson_rpc_call(connsock_t *cs, const char *rpc_req, const bool info_only,
++				    float timeout)
+ {
+-	float timeout = RPC_TIMEOUT;
+ 	char *http_req = NULL;
+ 	char *warning = NULL;
+ 	yyjson_doc *doc = NULL;
+@@ -929,19 +932,25 @@ out:
+ 
+ yyjson_doc *yyjson_rpc_call(connsock_t *cs, const char *rpc_req)
+ {
+-	return _yyjson_rpc_call(cs, rpc_req, false);
++	return _yyjson_rpc_call(cs, rpc_req, false, RPC_TIMEOUT);
++}
++
++/* SoloLuck: as yyjson_rpc_call but with a caller chosen timeout in seconds */
++yyjson_doc *yyjson_rpc_call_timeout(connsock_t *cs, const char *rpc_req, float timeout)
++{
++	return _yyjson_rpc_call(cs, rpc_req, false, timeout);
+ }
+ 
+ yyjson_doc *yyjson_rpc_response(connsock_t *cs, const char *rpc_req)
+ {
+-	return _yyjson_rpc_call(cs, rpc_req, true);
++	return _yyjson_rpc_call(cs, rpc_req, true, RPC_TIMEOUT);
+ }
+ 
+ /* For when we are submitting information that is not important and don't care
+  * about the response. */
+ void yyjson_rpc_msg(connsock_t *cs, const char *rpc_req)
+ {
+-	yyjson_doc *doc = _yyjson_rpc_call(cs, rpc_req, true);
++	yyjson_doc *doc = _yyjson_rpc_call(cs, rpc_req, true, RPC_TIMEOUT);
+ 
+ 	/* We don't care about the result */
+ 	yyjson_doc_free(doc);
+diff --git a/src/ckpool.h b/src/ckpool.h
+index d0b1e625..b07244fd 100644
+--- a/src/ckpool.h
++++ b/src/ckpool.h
+@@ -451,6 +451,7 @@ char *_send_recv_proc(const proc_instance_t *pi, const char *msg, int writetimeo
+ #define send_recv_proc(pi, msg) _send_recv_proc(&(pi), msg, UNIX_WRITE_TIMEOUT, UNIX_READ_TIMEOUT, __FILE__, __func__, __LINE__)
+ 
+ yyjson_doc *yyjson_rpc_call(connsock_t *cs, const char *rpc_req);
++yyjson_doc *yyjson_rpc_call_timeout(connsock_t *cs, const char *rpc_req, float timeout);
+ yyjson_doc *yyjson_rpc_response(connsock_t *cs, const char *rpc_req);
+ void yyjson_rpc_msg(connsock_t *cs, const char *rpc_req);
+ 
+diff --git a/src/generator.c b/src/generator.c
+index b41743dd..531cb9dd 100644
+--- a/src/generator.c
++++ b/src/generator.c
+@@ -12,6 +12,7 @@
+ #include <sys/epoll.h>
+ #include <sys/socket.h>
+ #include <ctype.h>
++#include <limits.h>
+ #include <math.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -414,78 +415,343 @@ static void clear_unix_msg(unix_msg_t **umsg)
+ 	}
+ }
+ 
+-/* How long to keep resubmitting a block that no bitcoind answered, such as
+- * across a node restart, and the cap on the delay between attempts. */
+-#define BLOCK_SUBMIT_SECS 300
+-#define BLOCK_SUBMIT_MAX_DELAY 10
++/* SoloLuck 2026-09-03, carried onto v1.9.0 2026-12-13: a solved block must
++ * never wait on a template connection. Upstream v1.9.0 submits to the current
++ * bitcoind and then to each other one in turn, every call on that node's
++ * shared connsock (serialised on cs->sem with getblocktemplate) and allowed
++ * RPC_TIMEOUT, so one hung node holds the block back from the healthy ones.
++ * Here every configured bitcoind gets its own throw-away connsock (own socket,
++ * own semaphore) in its own thread, each submitblock attempt is bounded to
++ * SUBMIT_RPC_TIMEOUT seconds and SUBMIT_RPC_ATTEMPTS attempts, preciousblock
++ * goes to every node that accepted, and the caller returns as soon as any node
++ * has accepted (or every node has given up). */
++static const char __attribute__((used)) sololuck_submit_marker[] = "SoloLuck-submit-fanout-20260903";
++
++#define SUBMIT_RPC_TIMEOUT 8	/* seconds to wait for a submitblock/preciousblock answer, per attempt */
++#define SUBMIT_RPC_ATTEMPTS 3	/* attempts per bitcoind: ~24 s on a hung node, then it is given up on */
++/* Hard upper bound on how long the caller (the stratifier) can block. Each
++ * thread is already bounded by connect (5 s) + SUBMIT_RPC_TIMEOUT per attempt. */
++#define SUBMIT_WAIT_MAX_MS ((5 + SUBMIT_RPC_TIMEOUT) * SUBMIT_RPC_ATTEMPTS * 1000 + 5000)
++
++/* SoloLuck 2026-09-10: when no node returns a verdict within that bound the
++ * block is UNRESOLVED, not rejected. Keep resubmitting it in the background,
++ * off the caller's thread, on a backoff until a node accepts it or names a
++ * reason for refusing it. (Upstream v1.9.0 retries for 300 s on the caller's
++ * thread instead, blocking the stratifier the whole time.) */
++#define SUBMIT_RETRY_MIN_MS   5000
++#define SUBMIT_RETRY_MAX_MS  60000
++#define SUBMIT_RETRY_MAX_S    1800	/* 30 min, then the saved hex must be replayed by hand */
++
++struct block_submit {
++	mutex_t lock;
++	pthread_cond_t cond;
++	char *blockhex;		/* raw block hex, read only once the threads start */
++	char blockhash[68];	/* display order hash of the header, for preciousblock */
++	tv_t start;
++	int servers;		/* threads spawned */
++	int finished;		/* threads done */
++	int accepted;		/* nodes that accepted (bitcoin.c counts "duplicate" as accepted) */
++	int answered;		/* nodes that returned a verdict at all -- silence is not one */
++	int refs;		/* threads + the caller; the last one out frees */
++};
+ 
+-/* Submit a solved block to the current bitcoind and, failing that, every other
+- * configured one. A block that no node answered is retried with increasing
+- * delays rather than dropped, since the whole reward depends on it. Returns 1
+- * if any node accepted it, 0 if a node answered and rejected it, and -1 if no
+- * node answered within BLOCK_SUBMIT_SECS. This blocks the calling thread for
+- * as long as it takes. */
+-int generator_submitblock(const char *buf)
++typedef struct block_submit block_submit_t;
++
++struct block_submit_server {
++	block_submit_t *bs;
++	char *url;
++	char *port;
++	char *auth;
++};
++
++typedef struct block_submit_server block_submit_server_t;
++
++static void block_submit_put(block_submit_t *bs)
+ {
+-	gdata_t *gdata = ckpool.gdata;
+-	int i, ret, delay = 1;
+-	server_instance_t *si;
+-	bool warn = false;
+-	time_t start;
++	bool last;
++
++	mutex_lock(&bs->lock);
++	last = !--bs->refs;
++	mutex_unlock(&bs->lock);
++	if (!last)
++		return;
++	pthread_cond_destroy(&bs->cond);
++	pthread_mutex_destroy(&bs->lock.mutex);
++	free(bs->blockhex);
++	free(bs);
++}
++
++/* One thread per configured bitcoind: submit the block on a private connsock
++ * that shares nothing with the getblocktemplate connection, then mark it
++ * precious on the nodes that accepted it. */
++static void *block_submit_thread(void *arg)
++{
++	block_submit_server_t *bss = arg;
++	block_submit_t *bs = bss->bs;
++	int attempt, verdict = -1;
++	connsock_t cs;
++	double elapsed;
++	tv_t now;
++
++	pthread_detach(pthread_self());
++	rename_proc("bsubmit");
++
++	memset(&cs, 0, sizeof(cs));
++	cs.fd = -1;
++	cs.url = bss->url;
++	cs.port = bss->port;
++	cs.auth = bss->auth;
++	cs.alive = true;
++	cksem_init(&cs.sem);
++	cksem_post(&cs.sem);
++
++	LOGWARNING("Submitting block to %s:%s", cs.url, cs.port);
++	/* Only silence is retried: an answer, accepting or refusing, is final */
++	for (attempt = 0; attempt < SUBMIT_RPC_ATTEMPTS && verdict < 0; attempt++)
++		verdict = submit_block_timeout(&cs, bs->blockhex, SUBMIT_RPC_TIMEOUT);
++	tv_time(&now);
++	elapsed = tvdiff(&now, &bs->start);
++	if (verdict > 0) {
++		LOGWARNING("Block accepted by %s:%s after %.3fs", cs.url, cs.port, elapsed);
++		if (bs->blockhash[0])
++			precious_block_timeout(&cs, bs->blockhash, SUBMIT_RPC_TIMEOUT);
++	} else if (!verdict)
++		LOGWARNING("Block REJECTED by %s:%s after %.3fs", cs.url, cs.port, elapsed);
++	else
++		LOGWARNING("Block submit to %s:%s got NO ANSWER after %.3fs -- this is NOT a rejection",
++			   cs.url, cs.port, elapsed);
++	cksem_destroy(&cs.sem);
++
++	mutex_lock(&bs->lock);
++	bs->finished++;
++	if (verdict > 0)
++		bs->accepted++;
++	if (verdict >= 0)
++		bs->answered++;
++	pthread_cond_broadcast(&bs->cond);
++	mutex_unlock(&bs->lock);
++
++	free(bss->url);
++	free(bss->port);
++	free(bss->auth);
++	free(bss);
++	block_submit_put(bs);
++	return NULL;
++}
+ 
+-	while (unlikely(!(si = gdata->current_si))) {
+-		if (!warn)
+-			LOGWARNING("No live current server in generator_blocksubmit! Resubmitting indefinitely!");
+-		warn = true;
+-		cksleep_ms(10);
++/* One bounded fan-out round: a private connsock per configured bitcoind, each
++ * thread capped at SUBMIT_RPC_ATTEMPTS x SUBMIT_RPC_TIMEOUT, returning as soon
++ * as any node accepts. Returns 1 if a node accepted the block, 0 if a node
++ * answered and none accepted, and -1 if no node returned a verdict at all, so
++ * the caller can tell a rejection apart from silence. Safe to call repeatedly. */
++static int block_submit_round(const char *buf)
++{
++	uchar header[80], hash[32], swap[32];
++	char hdrhex[161];
++	block_submit_t *bs;
++	double elapsed;
++	ts_t deadline, wait;
++	tv_t now;
++	int i, ret;
++
++	bs = ckzalloc(sizeof(block_submit_t));
++	mutex_init(&bs->lock);
++	cond_init(&bs->cond);
++	bs->blockhex = strdup(buf);
++	bs->refs = 1;	/* the caller */
++	tv_time(&bs->start);
++	/* Display order hash of the 80 byte header, for preciousblock.
++	 * hex2bin() insists on consuming the whole string, so hand it a NUL
++	 * terminated copy of just the header. */
++	if (strlen(buf) >= 160) {
++		memcpy(hdrhex, buf, 160);
++		hdrhex[160] = '\0';
++		if (hex2bin(header, hdrhex, 80)) {
++			gen_hash(header, hash, 80);
++			bswap_256(swap, hash);
++			__bin2hex(bs->blockhash, swap, 32);
++		}
+ 	}
+-	LOGNOTICE("Submitting block data!");
+-	start = time(NULL);
+-	while (42) {
+-		ret = submit_block(&si->cs, buf);
+-		if (ret > 0)
+-			return ret;
+-		for (i = 0; i < ckpool.btcds; i++) {
+-			server_instance_t *other = ckpool.servers[i];
+-			int oret;
++	if (!bs->blockhash[0])
++		LOGWARNING("Failed to derive the block hash from the block hex, skipping preciousblock");
+ 
+-			if (other == si)
+-				continue;
+-			LOGWARNING("Submitting block data to bitcoind %s:%s",
+-				   other->cs.url, other->cs.port);
+-			oret = submit_block(&other->cs, buf);
+-			if (oret > 0)
+-				return oret;
+-			if (!oret)
+-				ret = 0;
++	/* Copy what each thread needs out of the config strings (never freed)
++	 * rather than out of si->cs, which kill_server() frees on a dead node
++	 * and which is only populated once a node has passed server_alive(). */
++	for (i = 0; i < ckpool.btcds; i++) {
++		server_instance_t *si = ckpool.servers[i];
++		char *url = NULL, *port = NULL, *userpass;
++		block_submit_server_t *bss;
++		pthread_t pth;
++
++		if (!si || !si->url || !si->auth || !si->pass)
++			continue;
++		if (!extract_sockaddr(si->url, &url, &port)) {
++			LOGWARNING("Failed to extract address from %s for block submit", si->url);
++			continue;
++		}
++		userpass = strdup(si->auth);
++		realloc_strcat(&userpass, ":");
++		realloc_strcat(&userpass, si->pass);
++		bss = ckzalloc(sizeof(block_submit_server_t));
++		bss->auth = http_base64(userpass);
++		dealloc(userpass);
++		if (!bss->auth) {
++			LOGWARNING("Failed to create base64 auth for %s for block submit", si->url);
++			free(url);
++			free(port);
++			free(bss);
++			continue;
+ 		}
+-		/* A node has seen the block and judged it */
+-		if (!ret)
+-			return ret;
+-		if (time(NULL) - start >= BLOCK_SUBMIT_SECS)
++		bss->bs = bs;
++		bss->url = url;
++		bss->port = port;
++		mutex_lock(&bs->lock);
++		bs->servers++;
++		bs->refs++;
++		mutex_unlock(&bs->lock);
++		create_pthread(&pth, block_submit_thread, bss);
++	}
++
++	if (!bs->servers) {
++		LOGWARNING("No bitcoind configured to submit the block to!");
++		block_submit_put(bs);
++		return -1;
++	}
++
++	/* Return as soon as one node accepts, or once every node has given up;
++	 * slower threads carry on in the background and log their own outcome. */
++	tv_time(&now);
++	tv_to_ts(&deadline, &now);
++	ms_to_ts(&wait, SUBMIT_WAIT_MAX_MS);
++	timeraddspec(&deadline, &wait);
++	mutex_lock(&bs->lock);
++	while (!bs->accepted && bs->finished < bs->servers) {
++		if (cond_timedwait(&bs->cond, &bs->lock, &deadline) == ETIMEDOUT)
+ 			break;
+-		LOGWARNING("No bitcoind answered block submission, retrying in %d seconds", delay);
+-		sleep(delay);
+-		delay = MIN(delay * 2, BLOCK_SUBMIT_MAX_DELAY);
+-		/* Pick up any failover to a live server in the meantime */
+-		si = gdata->current_si;
+ 	}
+-	LOGEMERG("FAILED TO SUBMIT BLOCK: no bitcoind answered for %d seconds", BLOCK_SUBMIT_SECS);
++	ret = bs->accepted ? 1 : bs->answered ? 0 : -1;
++	tv_time(&now);
++	elapsed = tvdiff(&now, &bs->start);
++	LOGWARNING("Block %s: %d of %d bitcoinds accepted, %d answered, %d failed, %d still trying, %.3fs after solve",
++		   ret > 0 ? "SUBMITTED" : "NOT ACCEPTED", bs->accepted, bs->servers, bs->answered,
++		   bs->finished - bs->accepted, bs->servers - bs->finished, elapsed);
++	mutex_unlock(&bs->lock);
++	block_submit_put(bs);
++	return ret;
++}
++
++struct block_retry {
++	char *blockhex;
++	char hexpath[PATH_MAX];
++	int height;
++};
++
++typedef struct block_retry block_retry_t;
++
++/* Upstream's "keep resubmitting", moved off the caller's thread. Runs only when
++ * the first round produced NO verdict from any node -- i.e. the block is
++ * unresolved, not rejected. Backs off 5s -> 60s and stops the moment any node
++ * accepts it or names a reason for refusing it. */
++static void *block_retry_thread(void *arg)
++{
++	int delay = SUBMIT_RETRY_MIN_MS, rounds = 0, verdict = -1;
++	block_retry_t *br = arg;
++	tv_t start, now;
++
++	pthread_detach(pthread_self());
++	rename_proc("bretry");
++	tv_time(&start);
++
++	while (42) {
++		tv_time(&now);
++		if (tvdiff(&now, &start) >= SUBMIT_RETRY_MAX_S)
++			break;
++		cksleep_ms(delay);
++		delay *= 2;
++		if (delay > SUBMIT_RETRY_MAX_MS)
++			delay = SUBMIT_RETRY_MAX_MS;
++		rounds++;
++		verdict = block_submit_round(br->blockhex);
++		tv_time(&now);
++		if (verdict > 0) {
++			LOGWARNING("BLOCK %d ACCEPTED LATE: background resubmit round %d succeeded "
++				   "%.0fs after the solve. The block was never rejected.",
++				   br->height, rounds, tvdiff(&now, &start));
++			break;
++		}
++		if (!verdict) {
++			LOGWARNING("Block %d REJECTED by a bitcoind on background resubmit round %d, "
++				   "%.0fs after the solve", br->height, rounds, tvdiff(&now, &start));
++			break;
++		}
++		LOGWARNING("Block %d still UNRESOLVED after background resubmit round %d (%.0fs); "
++			   "no bitcoind has answered. Retrying in %ds.",
++			   br->height, rounds, tvdiff(&now, &start), delay / 1000);
++	}
++	if (verdict < 0)
++		LOGWARNING("Block %d GAVE UP after %d s of background resubmits and is still "
++			   "UNRESOLVED. Replay it by hand: bitcoin-cli submitblock \"$(cat %s)\"",
++			   br->height, SUBMIT_RETRY_MAX_S, br->hexpath);
++	free(br->blockhex);
++	free(br);
++	return NULL;
++}
++
++/* Submit a solved block to every configured bitcoind at once. Returns 1 if any
++ * node accepted it, 0 if a node answered and none accepted, and -1 if no node
++ * answered within SUBMIT_WAIT_MAX_MS -- UNRESOLVED, not rejected: it keeps
++ * being resubmitted in the background for up to SUBMIT_RETRY_MAX_S. height is
++ * only used for the log lines; pass 0 if it is not to hand. */
++int generator_submitblock_ex(const char *buf, int height)
++{
++	char hexpath[PATH_MAX] = {};
++	block_retry_t *br;
++	pthread_t pth;
++	FILE *hf;
++	int ret;
++
++	/* SoloLuck: persist the raw block before submitting so a failed submit
++	 * can be replayed by hand: bitcoin-cli submitblock "$(cat <file>)" */
++	snprintf(hexpath, sizeof(hexpath), "%s/submitblock-%ld.hex", ckpool.logdir, (long)time(NULL));
++	hf = fopen(hexpath, "we");
++	if (hf) {
++		fputs(buf, hf);
++		fputc('\n', hf);
++		fclose(hf);
++		LOGWARNING("Block hex saved to %s for manual resubmit", hexpath);
++	} else
++		LOGWARNING("Failed to save block hex to %s", hexpath);
++	LOGNOTICE("Submitting block data!");
++
++	ret = block_submit_round(buf);
++	if (ret >= 0)
++		return ret;
++
++	/* No node accepted it and no node named a reason for refusing it. That is
++	 * not a rejection -- nobody looked. Keep trying in the background. */
++	LOGWARNING("Block %d UNRESOLVED: no bitcoind returned a verdict. This is NOT a "
++		   "rejection; resubmitting in the background for up to %d s.",
++		   height, SUBMIT_RETRY_MAX_S);
++	br = ckzalloc(sizeof(block_retry_t));
++	br->blockhex = strdup(buf);
++	br->height = height;
++	snprintf(br->hexpath, sizeof(br->hexpath), "%s", hexpath);
++	create_pthread(&pth, block_retry_thread, br);
+ 	return -1;
+ }
+ 
+-void generator_preciousblock(const char *hash)
++int generator_submitblock(const char *buf)
+ {
+-	gdata_t *gdata = ckpool.gdata;
+-	server_instance_t *si;
+-	connsock_t *cs;
++	return generator_submitblock_ex(buf, 0);
++}
+ 
+-	if (unlikely(!(si = gdata->current_si))) {
+-		LOGWARNING("No live current server in generator_get_blockhash");
+-		return;
+-	}
+-	cs = &si->cs;
+-	precious_block(cs, hash);
++void generator_preciousblock(const char __maybe_unused *hash)
++{
++	/* SoloLuck: preciousblock is issued by generator_submitblock to every
++	 * bitcoind that accepted the block, on that node's own submit connsock.
++	 * The stratifier's call here is kept for API compatibility and does
++	 * nothing, so a hung template connection can never stall the caller. */
+ }
+ 
+ bool generator_get_blockhash(int height, char *hash)
+diff --git a/src/generator.h b/src/generator.h
+index f2c44506..d5e22734 100644
+--- a/src/generator.h
++++ b/src/generator.h
+@@ -27,6 +27,7 @@ bool generator_checkaddr(const char *addr, bool *script, bool *segwit);
+ char *generator_checktxn(const char *txn);
+ char *generator_get_txn(const char *hash);
+ int generator_submitblock(const char *buf);
++int generator_submitblock_ex(const char *buf, int height);
+ void generator_preciousblock(const char *hash);
+ bool generator_get_blockhash(int height, char *hash);
+ void *generator(void *arg);
+diff --git a/src/stratifier.c b/src/stratifier.c
+index 1161f302..7fcf107a 100644
+--- a/src/stratifier.c
++++ b/src/stratifier.c
+@@ -2508,8 +2508,12 @@ out:
+ 	free(fname);
+ }
+ 
+-/* Submit block data locally, absorbing and freeing gbt_block */
+-static bool local_block_submit(char *gbt_block, const uchar *flip32, int height)
++/* Submit block data locally, absorbing and freeing gbt_block.
++ * *unresolved (optional) comes back true when no bitcoind returned a verdict:
++ * the block is neither confirmed nor refused, and must not be recorded as
++ * rejected. The generator keeps resubmitting it in the background. */
++static bool local_block_submit(char *gbt_block, const uchar *flip32, int height,
++			       bool *unresolved)
+ {
+ 	char heighthash[68] = {}, rhash[68] = {};
+ 	uchar swap256[32];
+@@ -2518,10 +2522,12 @@ static bool local_block_submit(char *gbt_block, const uchar *flip32, int height)
+ 
+ 	swap_256(swap256, flip32);
+ 	__bin2hex(rhash, swap256, 32);
+-	submitted = generator_submitblock(gbt_block);
++	submitted = generator_submitblock_ex(gbt_block, height);
+ 	if (unlikely(submitted < 0))
+ 		save_unsubmitted_block(gbt_block, rhash, height);
+ 	ret = submitted > 0;
++	if (unresolved)
++		*unresolved = submitted < 0;
+ 	free(gbt_block);
+ 	generator_preciousblock(rhash);
+ 
+@@ -2541,6 +2547,11 @@ static bool local_block_submit(char *gbt_block, const uchar *flip32, int height)
+ 			ret = !strncmp(rhash, heighthash, 64);
+ 			LOGWARNING("Hash for forced possibly stale block, height %d confirms block was %s",
+ 				   height, ret ? "ACCEPTED" : "REJECTED");
++			/* Seeing our hash on chain settles it. Not seeing it does not:
++			 * a node that answers getblockhash but never answered
++			 * submitblock has still told us nothing about our block. */
++			if (ret && unresolved)
++				*unresolved = false;
+ 		}
+ 	}
+ 	return ret;
+@@ -2597,6 +2608,7 @@ static void put_workbase(sdata_t *sdata, workbase_t *wb)
+ 
+ static void block_solve(yyjson_mut_doc *doc);
+ static void block_reject(yyjson_mut_doc *doc);
++static void block_unresolved(yyjson_mut_doc *doc);
+ 
+ static void submit_node_block(sdata_t *sdata, yyjson_mut_val *val)
+ {
+@@ -2611,6 +2623,7 @@ static void submit_node_block(sdata_t *sdata, yyjson_mut_val *val)
+ 	double diff;
+ 	ts_t ts_now;
+ 	int64_t id;
++	bool unresolved = false;
+ 	bool ret;
+ 
+ 	if (unlikely(!yyjson_mut_obj_get_string(&enonce1, val, "enonce1"))) {
+@@ -2691,7 +2704,7 @@ static void submit_node_block(sdata_t *sdata, yyjson_mut_val *val)
+ 
+ 	/* Now we have enough to assemble a block */
+ 	gbt_block = process_block(wb, coinbase, cblen, swap, hash, flip32, blockhash);
+-	ret = local_block_submit(gbt_block, flip32, wb->height);
++	ret = local_block_submit(gbt_block, flip32, wb->height, &unresolved);
+ 
+ 	doc = yyjson_mut_pack("{si,ss,ss,sI,ss,ss,si,ss,sI,sf,ss,ss,ss,ss}",
+ 			 "height", wb->height,
+@@ -2712,6 +2725,8 @@ static void submit_node_block(sdata_t *sdata, yyjson_mut_val *val)
+ 
+ 	if (ret)
+ 		block_solve(doc);
++	else if (unresolved)
++		block_unresolved(doc);
+ 	else
+ 		block_reject(doc);
+ 
+@@ -4823,6 +4838,20 @@ static void block_reject(yyjson_mut_doc *doc)
+ 	LOGWARNING("Submitted, but had block %d rejected", height);
+ }
+ 
++/* Third outcome: the block was submitted but no bitcoind returned a verdict on
++ * it, so it is neither confirmed nor refused. Recording that as a rejection
++ * would be a false record of a block nobody has looked at. The generator is
++ * resubmitting it in the background and logs its own outcome. */
++static void block_unresolved(yyjson_mut_doc *doc)
++{
++	int height = 0;
++
++	yyjson_mut_obj_get_int(&height, yyjson_mut_doc_get_root(doc), "height");
++
++	LOGWARNING("Block %d submitted but UNRESOLVED -- no bitcoind answered. NOT counted "
++		   "as rejected; the generator is retrying it in the background.", height);
++}
++
+ /* Some upstream pools (like p2pool) don't update stratum often enough and
+  * miners disconnect if they don't receive regular communication so send them
+  * a ping at regular intervals */
+@@ -7212,7 +7241,7 @@ static bool ipc_rpc_submit_block(const workbase_t *wb, const uchar *data, const
+ 	mining_ipc_block_free(tblock);
+ 
+ 	LOGWARNING("Submitting block %d over RPC", wb->height);
+-	return local_block_submit(gbt_block, flip32, wb->height);
++	return local_block_submit(gbt_block, flip32, wb->height, NULL);
+ }
+ #endif
+ 
+@@ -7231,6 +7260,7 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
+ 	yyjson_mut_val *val;
+ 	uchar flip32[32];
+ 	ts_t ts_now;
++	bool unresolved = false;
+ 	bool ret;
+ 
+ 	/* Submit anything over 99.9% of the diff in case of rounding errors.
+@@ -7319,9 +7349,11 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
+ 			ret = ipc_rpc_submit_block(wb, data, coinbase, cblen, flip32);
+ 	} else
+ #endif
+-		ret = local_block_submit(gbt_block, flip32, wb->height);
++		ret = local_block_submit(gbt_block, flip32, wb->height, &unresolved);
+ 	if (ret)
+ 		block_solve(doc);
++	else if (unresolved)
++		block_unresolved(doc);
+ 	else
+ 		block_reject(doc);
+ 
+@@ -9700,7 +9732,7 @@ static void parse_remote_block(sdata_t *sdata, yyjson_mut_doc *doc, yyjson_mut_v
+ 		/* We rely on the remote server to give us the ID_BLOCK
+ 		 * responses, so only use this response to determine if we
+ 		 * should reset the best shares. */
+-		if (local_block_submit(gbt_block, flip32, wb->height)) {
++		if (local_block_submit(gbt_block, flip32, wb->height, NULL)) {
+ 			block_share_summary(sdata);
+ 			reset_bestshares(sdata);
+ 		}
+-- 
+2.47.3
+

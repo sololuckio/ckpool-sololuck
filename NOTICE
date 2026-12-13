@@ -11,9 +11,10 @@ UPSTREAM WORK
   Licensed under the GNU General Public License, version 3 or later.
 
   The patches in patches/ are diffs against ckpool v1.2.0, commit
-  2e44101e2da2c11f499be76d16e6a26cd95cfea7. They contain unmodified lines of
-  ckpool source as diff context and as removed lines. Those lines remain the
-  copyright of Con Kolivas.
+  2e44101e2da2c11f499be76d16e6a26cd95cfea7; those in patches-v1.9.0/ are diffs
+  against ckpool v1.9.0, commit 7b6cfe8d8500a904dc5a7cc1b35f88f4b45b4d1a. They
+  contain unmodified lines of ckpool source as diff context and as removed
+  lines. Those lines remain the copyright of Con Kolivas.
 
 MODIFICATIONS
 -------------
@@ -26,8 +27,9 @@ MODIFICATIONS
 
   SPDX-License-Identifier: GPL-3.0-or-later
 
-  All five patches were written with an AI assistant (Claude); each commit
-  message carries a Co-Authored-By trailer that records it.
+  All eight patches (five in patches/, three in patches-v1.9.0/) were written
+  with an AI assistant (Claude); each commit message carries a Co-Authored-By
+  trailer that records it.
 
 WHAT IS NOT COVERED BY THIS NOTICE
 ----------------------------------

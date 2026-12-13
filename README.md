@@ -1,8 +1,14 @@
 # SoloLuck's ckpool patches
 
 SoloLuck runs [ckpool](https://bitbucket.org/ckolivas/ckpool) in solo mode. These are the
-five patches it adds on top of upstream **v1.2.0** (`2e44101e`), published so the pool's
-behaviour can be read rather than taken on trust.
+patches it adds to upstream, published so the pool's behaviour can be read rather than taken
+on trust:
+
+- **Bitcoin pool, since 2026-12-14:** three patches on top of upstream **v1.9.0** (`7b6cfe8d`), in
+  [`patches-v1.9.0/`](patches-v1.9.0). They are the same changes as the five below, rewritten
+  for v1.9.0; see [The v1.9.0 set](#the-v190-set).
+- **DigiByte pool:** the original five patches on top of upstream **v1.2.0** (`2e44101e`), in
+  [`patches/`](patches). The Bitcoin pool ran these until 2026-12-14.
 
 ckpool is GPLv3. So are these. See [Licence](#licence) below.
 
@@ -12,17 +18,27 @@ SoloLuck has not found a Bitcoin block. Nothing in this repository changes that.
 
 ```sh
 git clone https://bitbucket.org/ckolivas/ckpool.git && cd ckpool
-git checkout 2e44101e          # v1.2.0
-git am /path/to/patches/*.patch
+git checkout 7b6cfe8d          # v1.9.0, the Bitcoin pool
+git am /path/to/patches-v1.9.0/*.patch
 ./autogen.sh && ./configure && make
 ```
 
-Or run [`apply.sh`](apply.sh), which does exactly that and then prints the git tree hash of
-the result so you can compare it against ours.
+For the DigiByte pool's source, check out `2e44101e` (v1.2.0) and apply `patches/*.patch`
+instead.
+
+Or run [`apply.sh`](apply.sh) (`./apply.sh` for v1.9.0, `./apply.sh --v1.2.0` for the five),
+which does exactly that and then prints the git tree hash of the result so you can compare
+it against ours.
 
 ### Check you got what we got
 
-All five apply to a clean v1.2.0 checkout in order, and the resulting tree is:
+The three apply to a clean v1.9.0 checkout in order, and the resulting tree is:
+
+```
+tree 427b68e17f8128a444090f4e932ae55d39109d27
+```
+
+The five apply to a clean v1.2.0 checkout in order, and the resulting tree is:
 
 ```
 tree d58aef465a30d56cf6d1d883e4a8e5889180b5d9
@@ -34,7 +50,21 @@ git rev-parse HEAD^{tree}      # after git am
 
 If that hash matches, your source tree is byte-for-byte the one these patches describe.
 The commit hashes will differ from ours (`git am` stamps a fresh committer date); the tree
-hash will not. The diff against upstream is seven source files, 576 insertions, 47 deletions:
+hash will not. Against upstream v1.9.0 the diff is seven source files, 549 insertions, 84
+deletions:
+
+```
+ src/bitcoin.c    |  36 +++++-
+ src/bitcoin.h    |   2 +
+ src/ckpool.c     |  76 ++++++++++-
+ src/ckpool.h     |   2 +
+ src/generator.c  | 384 ++++++++++++++++++++++++++++++++++++++++++++++---------
+ src/generator.h  |   1 +
+ src/stratifier.c | 132 +++++++++++++++++--
+ 7 files changed, 549 insertions(+), 84 deletions(-)
+```
+
+Against upstream v1.2.0, the five come to seven source files, 576 insertions, 47 deletions:
 
 ```
  src/bitcoin.c    |  67 ++++++++--
@@ -47,8 +77,8 @@ hash will not. The diff against upstream is seven source files, 576 insertions, 
  7 files changed, 576 insertions(+), 47 deletions(-)
 ```
 
-That is the whole artifact. SoloLuck's Bitcoin pool and its DigiByte pool run builds of
-exactly this source. (Its Bitcoin Cash pool runs a different ckpool fork and does not use
+That is the whole artifact. SoloLuck's Bitcoin pool runs a build of the v1.9.0 source and
+its DigiByte pool a build of the v1.2.0 source. (Its Bitcoin Cash pool runs a different ckpool fork and does not use
 these patches.)
 
 ## What each patch does
@@ -123,6 +153,32 @@ now marks the block unresolved and hands it to a background thread that keeps re
 on a backoff for up to 30 minutes, then prints the exact `bitcoin-cli` line to replay the
 saved hex. A genuine rejection is still a rejection.
 
+## The v1.9.0 set
+
+The five changes above, rewritten for v1.9.0 as three patches. What each one does is
+unchanged, except where v1.9.0 moved underneath it:
+
+**0001** is the old 0001. New: v1.9.0 can add listening addresses after the configured ones
+(Stratum V2, node, trusted and passthrough binds), so the floor array now grows with them; a
+port with no configured floor gets none. And v1.9.0 now lifts a `mining.suggest_difficulty` on
+any port above 4000 to its `highdiff` (1,000,000); a port with a floor uses its floor there
+instead, as it already does when a client connects, so a port whose floor is below 1,000,000 keeps
+that floor, and a miner asking for more than the floor still gets what it asked for.
+
+**0002** is the old 0002 plus the bech32 lowercase fold from the old 0003. v1.9.0 already
+refuses control characters in a username but still lets a space through, so the trim is
+still needed. New: a username that is nothing but spaces is refused as empty.
+
+**0003** is the rest of the old 0003, 0004 and 0005. v1.9.0 itself now submits a solved block
+to every configured node and tells a verdict from silence, but it asks one node at a time, on
+each node's shared `getblocktemplate` connection, allowing 60 s per call, on the stratifier's
+own thread for up to 300 s, so one stalled node still holds a block back from the others.
+This patch keeps v1.9.0's verdicts (1 accepted, 0 refused, -1 no answer) and replaces only
+that loop: every node at once, each on a private connection, 8 s × 3 attempts, the caller
+back on the first acceptance; the hex saved before the first submit; and a block no node has
+answered for is resubmitted in the background for up to 30 minutes and recorded as
+unresolved, not rejected.
+
 ## About the 0% fee — read this rather than believe it
 
 **The 0% is not in these patches.** It is a config value, and upstream ckpool's example
@@ -130,14 +186,14 @@ config is not zero.
 
 ckpool takes a donation as a *percentage*, read from the config in
 [`ckpool.c`](https://bitbucket.org/ckolivas/ckpool/src/master/src/ckpool.c) as `donation`,
-set to 0 below 0.1. The coinbase donation output is only ever constructed inside this
-branch in `stratifier.c`:
+set to 0 below 0.1. The coinbase donation output is only ever constructed under this
+condition in `stratifier.c`:
 
 ```c
 if (ckpool.donvalid && ckpool.donation > 0) {
 ```
 
-With `donation` at 0 that branch never runs, so no second output is built. SoloLuck's pools
+With `donation` at 0 that condition is never true, so no second output is built. SoloLuck's pools
 run with `"donation": 0.0` (or with the key absent, which is also 0).
 
 ⚠️ **The `ckpool.conf` in the upstream source tree says `"donation" : 2.0`.** That is

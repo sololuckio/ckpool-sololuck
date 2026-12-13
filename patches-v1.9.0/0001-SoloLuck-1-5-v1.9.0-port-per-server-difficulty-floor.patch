@@ -1,0 +1,280 @@
+From 753cfde009562a66625b27c9a50155fcc3b3000b Mon Sep 17 00:00:00 2001
+From: SoloLuck-ops <releases@sololuck.io>
+Date: Sun, 13 Dec 2026 23:01:59 +0700
+Subject: [PATCH 1/3] SoloLuck 1/5 (v1.9.0 port): per-server difficulty floors
+ + lifetime reject counters + 0% fee payout address
+
+Carried from 55d9162d (v1.2.0). New on v1.9.0: serverdiff[] now grows with
+the other per-server arrays (grow_int64s) because v1.9.0 appends SV2, node,
+trusted and passthrough binds to serverurl[]; the v1.2.0 patch never grew it.
+The serverdiff floor is applied after v1.9.0's own mindiff/highdiff clamp in
+suggest_diff.
+
+v1.9.0 clamps mining.suggest_difficulty to highdiff on every port above 4000. A port with a
+serverdiff floor uses its floor there instead, as it already does when the client connects, so
+a port whose floor is below highdiff keeps that floor rather than jumping to highdiff (1000000).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/ckpool.c     | 57 +++++++++++++++++++++++++++++++++++++++++++++++-
+ src/ckpool.h     |  1 +
+ src/stratifier.c | 43 ++++++++++++++++++++++++++++++------
+ 3 files changed, 93 insertions(+), 8 deletions(-)
+
+diff --git a/src/ckpool.c b/src/ckpool.c
+index ccdc351e..2654dd86 100644
+--- a/src/ckpool.c
++++ b/src/ckpool.c
+@@ -1481,6 +1481,18 @@ static bool *grow_bools(bool *old, int old_n, int new_n)
+ 	return p;
+ }
+ 
++/* SoloLuck: the per-server difficulty floors grow with the other per-server
++ * arrays, zero-filling new slots (0 = no floor). */
++static int64_t *grow_int64s(int64_t *old, int old_n, int new_n)
++{
++	int64_t *p = ckzalloc(sizeof(int64_t) * new_n);
++
++	if (old && old_n > 0)
++		memcpy(p, old, sizeof(int64_t) * ((old_n < new_n) ? old_n : new_n));
++	free(old);
++	return p;
++}
++
+ static bool parse_serverurls(yyjson_val *arr_val)
+ {
+ 	bool ret = false;
+@@ -1500,6 +1512,7 @@ static bool parse_serverurls(yyjson_val *arr_val)
+ 	ckpool.serverurls = arr_size;
+ 	ckpool.serverurl = ckalloc(sizeof(char *) * arr_size);
+ 	ckpool.server_highdiff = ckzalloc(sizeof(bool) * arr_size);
++	ckpool.serverdiff = ckzalloc(sizeof(int64_t) * arr_size);
+ 	ckpool.nodeserver = ckzalloc(sizeof(bool) * arr_size);
+ 	ckpool.trusted = ckzalloc(sizeof(bool) * arr_size);
+ 	ckpool.passthroughserver = ckzalloc(sizeof(bool) * arr_size);
+@@ -1518,6 +1531,43 @@ out:
+ 	return ret;
+ }
+ 
++/* Optional per-server difficulty array, index-aligned to serverurl. Each
++ * positive entry sets the starting/floor (vardiff minimum) difficulty for
++ * connections on that server binding. A zero (or missing/short) entry leaves
++ * that server on the default behaviour (vardiff from startdiff, or highdiff
++ * for high port servers). Must be parsed after parse_serverurls so that
++ * ckpool.serverdiff is already allocated. */
++static void parse_serverdiffs(yyjson_val *arr_val)
++{
++	int arr_size, i;
++
++	if (!arr_val)
++		return;
++	if (!yyjson_is_arr(arr_val)) {
++		LOGWARNING("Unable to parse serverdiff entries as an array");
++		return;
++	}
++	if (!ckpool.serverdiff) {
++		LOGWARNING("serverdiff specified but no serverurl array allocated");
++		return;
++	}
++	arr_size = yyjson_arr_size(arr_val);
++	for (i = 0; i < arr_size && i < ckpool.serverurls; i++) {
++		yyjson_val *val = yyjson_arr_get(arr_val, i);
++
++		if (!val || !yyjson_is_int(val)) {
++			LOGWARNING("Invalid serverdiff entry number %d, leaving default", i);
++			continue;
++		}
++		ckpool.serverdiff[i] = yyjson_get_sint(val);
++		LOGNOTICE("Server %d (%s) serverdiff floor set to %"PRId64, i,
++			  ckpool.serverurl[i] ? ckpool.serverurl[i] : "?", ckpool.serverdiff[i]);
++	}
++	if (arr_size != ckpool.serverurls)
++		LOGWARNING("serverdiff array size %d does not match serverurl count %d",
++			   arr_size, ckpool.serverurls);
++}
++
+ #ifdef HAVE_SV2
+ /* Parse an array of URL strings into *urls / *nurls (like serverurl). */
+ static bool parse_sv2_urllist(yyjson_val *arr_val, char ***urls, int *nurls,
+@@ -1663,6 +1713,7 @@ static void append_sv2_serverurls(char **urls, int nurl, bool jd, int defport)
+ 	total = n + nurl;
+ 	ckpool.serverurl = realloc(ckpool.serverurl, sizeof(char *) * total);
+ 	ckpool.server_highdiff = grow_bools(ckpool.server_highdiff, n, total);
++	ckpool.serverdiff = grow_int64s(ckpool.serverdiff, n, total);
+ 	ckpool.nodeserver = grow_bools(ckpool.nodeserver, n, total);
+ 	ckpool.trusted = grow_bools(ckpool.trusted, n, total);
+ 	ckpool.passthroughserver = grow_bools(ckpool.passthroughserver, n, total);
+@@ -1719,6 +1770,7 @@ static void parse_extra_serverurls(yyjson_val *arr_val, const char *name, bool *
+ 	total_urls = ckpool.serverurls + arr_size;
+ 	ckpool.serverurl = realloc(ckpool.serverurl, sizeof(char *) * total_urls);
+ 	ckpool.server_highdiff = grow_bools(ckpool.server_highdiff, ckpool.serverurls, total_urls);
++	ckpool.serverdiff = grow_int64s(ckpool.serverdiff, ckpool.serverurls, total_urls);
+ 	ckpool.nodeserver = grow_bools(ckpool.nodeserver, ckpool.serverurls, total_urls);
+ 	ckpool.trusted = grow_bools(ckpool.trusted, ckpool.serverurls, total_urls);
+ 	ckpool.passthroughserver = grow_bools(ckpool.passthroughserver, ckpool.serverurls, total_urls);
+@@ -1837,6 +1889,9 @@ static void parse_config(void)
+ #endif
+ 		}
+ 	}
++	/* Optional per-server difficulty floors, index-aligned to serverurl */
++	arr_val = yyjson_obj_get(json_conf, "serverdiff");
++	parse_serverdiffs(arr_val);
+ 	arr_val = yyjson_obj_get(json_conf, "nodeserver");
+ 	parse_extra_serverurls(arr_val, "nodeserver", &ckpool.nodeserver, &ckpool.nodeservers);
+ 	arr_val = yyjson_obj_get(json_conf, "trusted");
+@@ -2351,7 +2406,7 @@ int main(int argc, char **argv)
+ 			ckpool.btcdpass[i] = strdup("pass");
+ 	}
+ 
+-	ckpool.donaddress = "bc1q28kkr5hk4gnqe3evma6runjrd2pvqyp8fpwfzu";
++	ckpool.donaddress = "bc1q9t8v8e29xhhxlj3tt5ulj4dxal8ud3wreessha";
+ 
+ 	/* Donations on testnet are meaningless but required for complete
+ 	 * testing. Testnet and regtest addresses */
+diff --git a/src/ckpool.h b/src/ckpool.h
+index b3ff3b88..d0b1e625 100644
+--- a/src/ckpool.h
++++ b/src/ckpool.h
+@@ -290,6 +290,7 @@ struct ckpool_instance {
+ 	char **serverurl; // Array of URLs to bind our server/proxy to
+ 	int serverurls; // Number of server bindings
+ 	bool *server_highdiff; // If this server is highdiff
++	int64_t *serverdiff; // Per-server starting/floor difficulty (0 = use default/highdiff behaviour)
+ 	bool *nodeserver; // If this server URL serves node information
+ 	int nodeservers; // If this server has remote node servers
+ 	bool *trusted; // If this server URL accepts trusted remote nodes
+diff --git a/src/stratifier.c b/src/stratifier.c
+index 28a71360..06a5cfc7 100644
+--- a/src/stratifier.c
++++ b/src/stratifier.c
+@@ -171,6 +171,7 @@ struct user_instance {
+ 	int64_t best_ever; /* Best share ever found by this user */
+ 
+ 	int64_t shares;
++	int64_t rejects; /* Diff-weighted rejected shares, lifetime */
+ 
+ 	int64_t uadiff; /* Shares not yet accounted for in hashmeter */
+ 
+@@ -207,6 +208,7 @@ struct worker_instance {
+ 	worker_instance_t *prev;
+ 
+ 	int64_t shares;
++	int64_t rejects; /* Diff-weighted rejected shares, lifetime */
+ 
+ 	int64_t uadiff; /* Shares not yet accounted for in hashmeter */
+ 
+@@ -4209,7 +4211,17 @@ static stratum_instance_t *__stratum_add_instance(int64_t id, const char *addres
+ 		server = 0;
+ 	client->server = server;
+ 	client->diff = client->old_diff = ckpool.startdiff;
+-	if (ckpool.server_highdiff && ckpool.server_highdiff[server]) {
++	/* A per-server difficulty floor takes precedence over the single global
++	 * highdiff. serverdiff[server] becomes this client's suggest_diff, which
++	 * the vardiff algorithm then treats as the minimum (floor) difficulty for
++	 * this connection. Applies regardless of port (so low ports can also have
++	 * an elevated floor). Falls back to the existing highdiff behaviour when
++	 * no per-server difficulty is configured for this server. */
++	if (ckpool.serverdiff && ckpool.serverdiff[server] > 0) {
++		client->suggest_diff = ckpool.serverdiff[server];
++		if (client->suggest_diff > client->diff)
++			client->diff = client->old_diff = client->suggest_diff;
++	} else if (ckpool.server_highdiff && ckpool.server_highdiff[server]) {
+ 		client->suggest_diff = ckpool.highdiff;
+ 		if (client->suggest_diff > client->diff)
+ 			client->diff = client->old_diff = client->suggest_diff;
+@@ -6294,6 +6306,7 @@ static void read_userstats(sdata_t *sdata, int tvsec_diff)
+ 		yyjson_obj_get_int(&lastshare, val, "lastshare");
+ 		user->last_share.tv_sec = lastshare;
+ 		yyjson_obj_get_int64(&user->shares, val, "shares");
++		yyjson_obj_get_int64(&user->rejects, val, "rejects");
+ 		yyjson_obj_get_double(&user->best_diff, val, "bestshare");
+ 		yyjson_obj_get_int64(&user->best_ever, val, "bestever");
+ 		yyjson_obj_get_int64(&authorised, val, "authorised");
+@@ -6340,6 +6353,7 @@ static void read_userstats(sdata_t *sdata, int tvsec_diff)
+ 			if (worker->best_diff > worker->best_ever)
+ 				worker->best_ever = double_to_i64_sat(worker->best_diff);
+ 			yyjson_obj_get_int64(&worker->shares, arr_val, "shares");
++			yyjson_obj_get_int64(&worker->rejects, arr_val, "rejects");
+ 			LOGINFO("Successfully read worker %s stats %f %f %f %f %f %ld", worker->workername,
+ 				worker->dsps1, worker->dsps5, worker->dsps60, worker->dsps1440, worker->best_diff, worker->best_ever);
+ 			if (tvsec_diff > 60) {
+@@ -6618,9 +6632,10 @@ static void client_auth(stratum_instance_t *client, user_instance_t *user,
+ 			if (ckpool.userproxy)
+ 				check_global_user(user, client);
+ 		} else {
+-			LOGNOTICE("Authorised client %s %s worker %s as user %s",
++			LOGNOTICE("Authorised client %s %s worker %s as user %s on server %s",
+ 				  client->identity, client->address, client->workername,
+-				  user->username);
++				  user->username,
++				  (client->server < ckpool.serverurls ? ckpool.serverurl[client->server] : "?"));
+ 		}
+ 		user->failed_authtime = 0;
+ 		user->auth_backoff = DEFAULT_AUTH_BACKOFF; /* Reset auth backoff time */
+@@ -6891,6 +6906,11 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
+ 
+ 	mutex_lock(&ckp_sdata->uastats_lock);
+ 	account_client_share(&ckp_sdata->stats, client, diff, valid);
++	if (!valid) {
++		/* SoloLuck: lifetime diff-weighted rejects per worker and user */
++		worker->rejects += diff;
++		user->rejects += diff;
++	}
+ 	mutex_unlock(&ckp_sdata->uastats_lock);
+ 
+ 	/* Count only accepted and stale rejects in diff calculation. */
+@@ -8827,8 +8847,15 @@ static void suggest_diff(stratum_instance_t *client, const char *method,
+ 	 * highdiff port, since suggest_diff replaces the highdiff floor set
+ 	 * when the client connected. */
+ 	mindiff = ckpool.mindiff;
+-	if (ckpool.server_highdiff && ckpool.server_highdiff[client->server] &&
+-	    ckpool.highdiff > mindiff)
++	/* SoloLuck: as when the client connected, a per-server difficulty floor
++	 * takes precedence over highdiff, so a client can neither suggest its way
++	 * below the tier configured for its port nor be lifted to highdiff on it. */
++	if (ckpool.serverdiff && client->server < ckpool.serverurls &&
++	    ckpool.serverdiff[client->server] > 0) {
++		if (ckpool.serverdiff[client->server] > mindiff)
++			mindiff = ckpool.serverdiff[client->server];
++	} else if (ckpool.server_highdiff && ckpool.server_highdiff[client->server] &&
++		   ckpool.highdiff > mindiff)
+ 		mindiff = ckpool.highdiff;
+ 	if (sdiff < mindiff)
+ 		sdiff = mindiff;
+@@ -10730,7 +10757,7 @@ static void *statsupdate(void __maybe_unused *arg)
+ 			ghs = user->dsps10080 * nonces;
+ 			suffix_string(ghs, suffix10080, 16, 0);
+ 
+-			doc = yyjson_mut_pack("{ss,ss,ss,ss,ss,sI,si,sI,sf,sI,sI}",
++			doc = yyjson_mut_pack("{ss,ss,ss,ss,ss,sI,si,sI,sI,sf,sI,sI}",
+ 				"hashrate1m", suffix1,
+ 				"hashrate5m", suffix5,
+ 				"hashrate1hr", suffix60,
+@@ -10739,6 +10766,7 @@ static void *statsupdate(void __maybe_unused *arg)
+ 			        "lastshare", user->last_share.tv_sec,
+ 				"workers", user->workers + user->remote_workers,
+ 				"shares", user->shares,
++				"rejects", user->rejects,
+ 				"bestshare", user->best_diff,
+ 				"bestever", user->best_ever,
+ 				"authorised", user->auth_time);
+@@ -10796,7 +10824,7 @@ static void *statsupdate(void __maybe_unused *arg)
+ 
+ 				LOGDEBUG("Storing worker %s", worker->workername);
+ 
+-				wval = yyjson_mut_pack_val(doc, "{ss,ss,ss,ss,ss,ss,sI,sI,sf,sI}",
++				wval = yyjson_mut_pack_val(doc, "{ss,ss,ss,ss,ss,ss,sI,sI,sI,sf,sI}",
+ 					"workername", worker->workername,
+ 					"hashrate1m", suffix1,
+ 					"hashrate5m", suffix5,
+@@ -10805,6 +10833,7 @@ static void *statsupdate(void __maybe_unused *arg)
+ 					"hashrate7d", suffix10080,
+ 				        "lastshare", worker->last_share.tv_sec,
+ 					"shares", worker->shares,
++					"rejects", worker->rejects,
+ 					"bestshare", worker->best_diff,
+ 					"bestever", worker->best_ever);
+ 				yyjson_mut_arr_append(workers_arr, wval);
+-- 
+2.47.3
+

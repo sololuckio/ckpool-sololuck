@@ -1,0 +1,95 @@
+From f320aef36406764c7de1f4168f89da6f8c121fbb Mon Sep 17 00:00:00 2001
+From: SoloLuck-ops <releases@sololuck.io>
+Date: Sun, 13 Dec 2026 23:01:59 +0700
+Subject: [PATCH 2/3] SoloLuck 2/5 (v1.9.0 port): trim whitespace from the
+ username before address validation; fold bech32 usernames to lowercase
+
+Carried from 515c81c4 and the stratifier half of bbc7ba5b (v1.2.0).
+v1.9.0's workername_error() refuses control characters but still lets a
+space through, so the trim is still needed. New: an all-whitespace username
+is refused as empty, since trimming can now produce one after
+workername_error() has passed it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/stratifier.c | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/src/stratifier.c b/src/stratifier.c
+index 06a5cfc7..1161f302 100644
+--- a/src/stratifier.c
++++ b/src/stratifier.c
+@@ -19,6 +19,8 @@
+ #include <float.h>
+ #include <math.h>
+ #include <string.h>
++#include <strings.h>
++#include <ctype.h>
+ #include <unistd.h>
+ 
+ #ifdef HAVE_ZMQ_H
+@@ -6523,6 +6525,40 @@ static bool user_exists(sdata_t *sdata, const char *username)
+ 	return user != NULL;
+ }
+ 
++/* Miners commonly paste a payout address with stray surrounding whitespace.
++ * bitcoind's validateaddress trims it and reports the address valid, but our own
++ * base58 decoder does not, so the coinbase would be built from the untrimmed
++ * string and pay to a script that is NOT the miner's address - silently wrong
++ * rather than rejected. Trim before both the user lookup and address_to_txn so
++ * the two validators agree, and so " addr" and "addr" collapse to one account
++ * instead of two. */
++static char *trim_username(char *username)
++{
++	char *end;
++
++	if (!username)
++		return username;
++	while (*username == ' ' || *username == '\t' || *username == '\r' ||
++	       *username == '\n')
++		username++;
++	end = username + strlen(username);
++	while (end > username && (end[-1] == ' ' || end[-1] == '\t' ||
++				  end[-1] == '\r' || end[-1] == '\n'))
++		*(--end) = '\0';
++	/* bech32/bech32m addresses are case-insensitive by spec (BIP173), and
++	 * bitcoind accepts BC1Q... as readily as bc1q..., but the user table
++	 * keys on the exact string. Fold them so both spellings are one
++	 * account. Base58 addresses are case-sensitive and left untouched. */
++	if (!strncasecmp(username, "bc1", 3) || !strncasecmp(username, "tb1", 3) ||
++	    !strncasecmp(username, "bcrt1", 5)) {
++		char *p;
++
++		for (p = username; *p; p++)
++			*p = tolower((unsigned char)*p);
++	}
++	return username;
++}
++
+ /* This simply strips off the first part of the workername and matches it to a
+  * user or creates a new one. Needs to be entered with client holding a ref
+  * count. Returns NULL with *why set if no user can be had. */
+@@ -6545,6 +6581,12 @@ static user_instance_t *generate_user(stratum_instance_t *client,
+ 	}
+ 	base_username = strdupa(workername);
+ 	username = strsep(&base_username, "._");
++	username = trim_username(username);
++	/* Trimming can leave nothing, which workername_error() could not see */
++	if (unlikely(!*username)) {
++		*why = "Empty username parameter";
++		return NULL;
++	}
+ 	len = strlen(username);
+ 	if (unlikely(len > 127))
+ 		username[127] = '\0';
+@@ -9314,6 +9356,7 @@ static user_instance_t *generate_remote_user(const char *workername)
+ 	username = strsep(&base_username, "._");
+ 	if (!username || !strlen(username))
+ 		username = base_username;
++	username = trim_username(username);
+ 	/* The username becomes a filename under logs/users/ so it must be
+ 	 * filtered as it is for directly connected clients in parse_authorise,
+ 	 * remembering the fallback above can leave separators in it. */
+-- 
+2.47.3
+
